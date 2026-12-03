@@ -1,9 +1,10 @@
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from scipy.optimize import minimize, minimize_scalar
-from scipy.special import expit
-from scipy.stats import ks_2samp, wasserstein_distance
+from scipy.special import expit, ndtr
+from scipy.stats import ks_2samp, norm, wasserstein_distance
 
 
 def classification_metrics(labels, predictions, bins=15):
@@ -98,3 +99,71 @@ def prediction_drift(previous, current):
         "std_ratio": float(np.std(current) / previous_std) if previous_std else None,
         "bottom_decile_mae": float(difference[previous <= cutoff].mean()),
     }
+
+
+
+def _auc_placements(labels, probabilities):
+    positives = probabilities[labels == 1]
+    negatives = probabilities[labels == 0]
+
+    def left_right(values, queries):
+        sorted_values = np.sort(values)
+        return (np.searchsorted(sorted_values, queries, "left")
+                + np.searchsorted(sorted_values, queries, "right")) / (2 * len(values))
+
+    return left_right(negatives, positives), 1 - left_right(positives, negatives)
+
+
+def paired_comparison(reference, tested):
+    for key in ("row_id", "label"):
+        if not np.array_equal(reference[key].to_numpy(), tested[key].to_numpy()):
+            raise ValueError("Predictions are not paired by row and label")
+    y = reference["label"].to_numpy()
+    pa = reference["prediction"].to_numpy().astype(np.float64)
+    pb = tested["prediction"].to_numpy().astype(np.float64)
+    positive_a, negative_a = _auc_placements(y, pa)
+    positive_b, negative_b = _auc_placements(y, pb)
+    pos_delta = positive_b - positive_a
+    neg_delta = negative_b - negative_a
+    auc_delta = pos_delta.mean()
+    auc_se = np.sqrt(pos_delta.var(ddof=1) / len(pos_delta) + neg_delta.var(ddof=1) / len(neg_delta))
+
+    def loss(p):
+        p = p.clip(1e-7, 1 - 1e-7)
+        return -y * np.log(p) - (1 - y) * np.log1p(-p)
+
+    loss_delta = loss(pb) - loss(pa)
+    loss_se = loss_delta.std(ddof=1) / np.sqrt(len(loss_delta))
+    return (("auc", auc_delta, auc_se), ("logloss", loss_delta.mean(), loss_se))
+
+
+def holm_adjust(rows):
+    ordered = sorted(rows, key=lambda row: row["p"])
+    maximum = 0.0
+    for i, row in enumerate(ordered):
+        maximum = max(maximum, min(1.0, (len(ordered) - i) * row["p"]))
+        row["p_holm"] = maximum
+
+
+def compare_test_predictions(paths, seeds):
+    """Compute paired DeLong and cross-entropy contrasts with Holm correction per seed."""
+    rows = []
+    for seed in seeds:
+        controls = {method: pq.read_table(paths[method, seed] / "predictions.parquet")
+                    for method in ("none", "adam")}
+        family = []
+        for (method, initial_seed), path in paths.items():
+            if initial_seed != seed or method in controls:
+                continue
+            baseline = "adam" if method == "adamclip" else "none"
+            tested = pq.read_table(path / "predictions.parquet")
+            for metric, delta, se in paired_comparison(controls[baseline], tested):
+                radius = norm.ppf(0.975) * se
+                p = float(2 * ndtr(-abs(delta / se))) if se else float(delta == 0)
+                family.append({
+                    "method": method, "seed": seed, "baseline": baseline, "metric": metric,
+                    "delta": delta, "ci_low": delta - radius, "ci_high": delta + radius, "p": p,
+                })
+        holm_adjust(family)
+        rows.extend(family)
+    return rows
